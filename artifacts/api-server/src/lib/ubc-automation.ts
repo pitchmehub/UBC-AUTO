@@ -488,77 +488,195 @@ export class RoboUBC {
   }
 
   private async preencherCorpoObra(obra: ObraInput): Promise<void> {
-    for (const titular of obra.titulares) {
-      await this.adicionarTitular(titular);
+    for (let i = 0; i < obra.titulares.length; i++) {
+      const titular = obra.titulares[i];
+      this.log(`  Adicionando titular ${i + 1}/${obra.titulares.length}: ${titular.nome}`);
+      await this.salvarScreenshot(`titular-${i + 1}-antes`);
+
+      // Wrap each titular in a 90s timeout so it never hangs forever
+      const timedOut = await Promise.race([
+        this.adicionarTitular(titular, i + 1).then(() => false),
+        new Promise<true>(r => setTimeout(() => r(true), 90000)),
+      ]);
+
+      if (timedOut) {
+        await this.salvarScreenshot(`titular-${i + 1}-timeout`);
+        this.log(`  ⚠ Titular ${i + 1} excedeu 90s — pulando e continuando`);
+        // Try to dismiss any open inner dialog before moving on
+        try { await this.page!.keyboard.press("Escape"); } catch { }
+        await this.page!.waitForTimeout(1000).catch(() => {});
+      } else {
+        await this.salvarScreenshot(`titular-${i + 1}-depois`);
+      }
     }
   }
 
-  private async adicionarTitular(titular: Titular): Promise<void> {
+  private async adicionarTitular(titular: Titular, idx: number = 1): Promise<void> {
     const page = this.page!;
     try {
-      // Click "Adicionar Titular"
+      // Count dialogs before clicking "Adicionar Titular"
+      const dialogsBefore = await page.locator('[role="dialog"]').count().catch(() => 0);
+
+      // Click "Adicionar Titular" — scoped to NOT be inside a nested dialog button that closes things
       const addSelectors = [
         'button:has-text("Adicionar Titular")',
         'button:has-text("Adicionar")',
+        '[role="button"]:has-text("Adicionar Titular")',
         ':text("Adicionar Titular")',
       ];
+      let addClicked = false;
       for (const sel of addSelectors) {
         try {
-          await page.locator(sel).first().click({ timeout: SHORT });
+          await page.locator(sel).first().click({ timeout: 8000 });
+          addClicked = true;
+          this.log(`    Botão "Adicionar Titular" clicado: ${sel}`);
           break;
         } catch { }
       }
-      await page.waitForTimeout(1000);
+      if (!addClicked) {
+        await this.salvarScreenshot(`titular-${idx}-sem-botao`);
+        await this.listarBotoes();
+        this.log(`  ⚠ Botão "Adicionar Titular" não encontrado`);
+        return;
+      }
+
+      await page.waitForTimeout(1500);
+
+      // Find the NEW (innermost/last) dialog that appeared after clicking
+      // The titular dialog is the last [role="dialog"] on the page
+      const dialogsAfter = await page.locator('[role="dialog"]').count().catch(() => 0);
+      this.log(`    Dialogs: antes=${dialogsBefore}, depois=${dialogsAfter}`);
+
+      // Use the last dialog as our scope
+      const dialogScope = dialogsAfter > 0
+        ? page.locator('[role="dialog"]').last()
+        : page.locator('body');
+
+      await this.salvarScreenshot(`titular-${idx}-form-aberto`);
 
       const docLimpo = titular.documento.replace(/\D/g, "");
       const classe = titular.ehEditora ? CLASSE_CNPJ : CLASSE_CPF;
 
+      // Fill document (CPF or CNPJ)
       if (docLimpo) {
         const labelDoc = titular.ehEditora ? "CNPJ" : "CPF";
-        try {
-          await page.getByLabel(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 });
-        } catch {
-          try {
-            await page.getByPlaceholder(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 });
-          } catch { }
+        let filled = false;
+        const docStrategies = [
+          () => dialogScope.getByLabel(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 }),
+          () => dialogScope.getByPlaceholder(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 }),
+          () => dialogScope.locator(`input[placeholder*="${labelDoc}" i]`).first().fill(docLimpo, { timeout: 5000 }),
+          () => dialogScope.locator('input[type="text"]').first().fill(docLimpo, { timeout: 5000 }),
+        ];
+        for (const fn of docStrategies) {
+          try { await fn(); filled = true; break; } catch { }
         }
+        if (!filled) this.log(`  ⚠ Não preencheu campo ${labelDoc}`);
+
         await page.keyboard.press("Tab");
-        await page.waitForTimeout(1500);
+        // Wait for CPF lookup — portal may fetch person data async
+        await page.waitForTimeout(3000);
+
+        // Handle autocomplete suggestion list that portal may show
+        await this.descartarSugestaoLookup(dialogScope);
       } else {
-        try {
-          await page.getByLabel("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 });
-        } catch {
-          try {
-            await page.getByPlaceholder("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 });
-          } catch { }
+        let filled = false;
+        const nomeStrategies = [
+          () => dialogScope.getByLabel("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 }),
+          () => dialogScope.getByPlaceholder("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 }),
+          () => dialogScope.locator('input[type="text"]').first().fill(titular.nome, { timeout: 5000 }),
+        ];
+        for (const fn of nomeStrategies) {
+          try { await fn(); filled = true; break; } catch { }
         }
+        if (!filled) this.log(`  ⚠ Não preencheu campo Nome`);
         await page.keyboard.press("Tab");
         await page.waitForTimeout(1500);
       }
 
-      await this.selecionarDropdown("Classe", classe);
-      await this.preencherInput("Percentual", String(titular.participacao));
+      await this.salvarScreenshot(`titular-${idx}-apos-doc`);
+
+      // Select "Classe" — scoped to the titular dialog
+      await this.selecionarDropdownEscopado(dialogScope, "Classe", classe);
+
+      // Fill "Percentual" — scoped
+      await this.preencherInputEscopado(dialogScope, "Percentual", String(titular.participacao));
+
       if (titular.dataInicio) {
-        await this.preencherInput("Data de Início", titular.dataInicio);
+        await this.preencherInputEscopado(dialogScope, "Data", titular.dataInicio);
       }
 
+      await this.salvarScreenshot(`titular-${idx}-pre-confirmar`);
+      await this.listarBotoes();
+
+      // Click "Confirmar" SCOPED to the titular dialog only
       const confirmarSelectors = [
         'button:has-text("Confirmar")',
         'button:has-text("Salvar")',
+        'button:has-text("Adicionar")',
         'button:has-text("OK")',
         'button[type="submit"]',
       ];
+      let confirmed = false;
       for (const sel of confirmarSelectors) {
         try {
-          await page.locator(sel).first().click({ timeout: SHORT });
-          break;
+          const btn = dialogScope.locator(sel).first();
+          const visible = await btn.isVisible({ timeout: 3000 }).catch(() => false);
+          if (visible) {
+            await btn.click({ timeout: SHORT });
+            confirmed = true;
+            this.log(`    "Confirmar" clicado: ${sel} (dentro do dialog)`);
+            break;
+          }
         } catch { }
       }
-      await page.waitForTimeout(800);
-      this.log(`  Titular: ${titular.nome} (${titular.participacao}%)`);
+
+      if (!confirmed) {
+        // Fallback: last button in dialog
+        try {
+          const lastBtn = dialogScope.locator("button").last();
+          await lastBtn.click({ timeout: SHORT });
+          confirmed = true;
+          this.log("    Clicou último botão do dialog como fallback");
+        } catch { }
+      }
+
+      if (!confirmed) {
+        await this.salvarScreenshot(`titular-${idx}-sem-confirmar`);
+        this.log(`  ⚠ Botão "Confirmar" não encontrado no dialog`);
+      }
+
+      await page.waitForTimeout(1500);
+      this.log(`  ✓ Titular ${idx}: ${titular.nome} (${titular.participacao}%)`);
     } catch (err) {
+      await this.salvarScreenshot(`titular-${idx}-erro`);
       logger.warn({ err, titular: titular.nome }, "Erro ao adicionar titular");
-      this.log(`  ⚠ Falha ao adicionar titular: ${titular.nome}`);
+      this.log(`  ⚠ Erro no titular ${idx} (${titular.nome}): ${err instanceof Error ? err.message.split("\n")[0] : err}`);
+      // Try Escape to close any stuck dialog
+      try { await page.keyboard.press("Escape"); } catch { }
+      await page.waitForTimeout(500);
+    }
+  }
+
+  private async descartarSugestaoLookup(scope: import("playwright").Locator): Promise<void> {
+    const page = this.page!;
+    // If a lookup suggestion list appeared (autocomplete), click the first option
+    const suggestionSelectors = [
+      '[role="listbox"] [role="option"]:first-child',
+      '.autocomplete-results li:first-child',
+      '.suggestions li:first-child',
+      '[role="option"]:first-child',
+    ];
+    for (const sel of suggestionSelectors) {
+      try {
+        const el = page.locator(sel).first();
+        const visible = await el.isVisible({ timeout: 2000 }).catch(() => false);
+        if (visible) {
+          await el.click({ timeout: 3000 });
+          this.log("    Selecionou sugestão do lookup de CPF/CNPJ");
+          await page.waitForTimeout(500);
+          return;
+        }
+      } catch { }
     }
   }
 
@@ -657,27 +775,88 @@ export class RoboUBC {
   }
 
   private async selecionarDropdown(label: string, valor: string): Promise<void> {
+    await this.selecionarDropdownEscopado(this.page!.locator("body"), label, valor);
+  }
+
+  // Scoped versions — operate within a specific container (e.g. the innermost dialog)
+  private async preencherInputEscopado(
+    scope: import("playwright").Locator,
+    label: string,
+    valor: string
+  ): Promise<void> {
+    const strategies = [
+      () => scope.getByLabel(label, { exact: false }).fill(valor, { timeout: 5000 }),
+      () => scope.getByPlaceholder(label, { exact: false }).fill(valor, { timeout: 5000 }),
+      () => scope.locator(`[aria-label*="${label}" i]`).first().fill(valor, { timeout: 5000 }),
+      () => scope.locator(`input[placeholder*="${label}" i]`).first().fill(valor, { timeout: 5000 }),
+    ];
+    for (const fn of strategies) {
+      try { await fn(); return; } catch { }
+    }
+    this.log(`  ⚠ Não preencheu campo "${label}"`);
+  }
+
+  private async selecionarDropdownEscopado(
+    scope: import("playwright").Locator,
+    label: string,
+    valor: string
+  ): Promise<void> {
     const page = this.page!;
-    // Strategy 1: native select
+
+    // Strategy 1: native <select> scoped
     try {
-      const sel = page.getByLabel(label, { exact: false });
-      const tag = await sel.evaluate(el => el.tagName.toLowerCase()).catch(() => "");
+      const el = scope.getByLabel(label, { exact: false }).first();
+      const tag = await el.evaluate(n => n.tagName.toLowerCase(), undefined, { timeout: 3000 }).catch(() => "");
       if (tag === "select") {
-        await sel.selectOption({ label: valor }, { timeout: 5000 });
+        await el.selectOption({ label: valor }, { timeout: 5000 });
         return;
       }
     } catch { }
-    // Strategy 2: combobox click + option
+
+    // Strategy 2: native <select> by any select inside scope
     try {
-      const combo = page.getByRole("combobox", { name: label, exact: false });
+      const selects = scope.locator("select");
+      const count = await selects.count().catch(() => 0);
+      for (let i = 0; i < count; i++) {
+        const sel = selects.nth(i);
+        const ariaLabel = await sel.getAttribute("aria-label").catch(() => "");
+        const name = await sel.getAttribute("name").catch(() => "");
+        const id = await sel.getAttribute("id").catch(() => "");
+        const labelText = (ariaLabel ?? "") + (name ?? "") + (id ?? "");
+        if (labelText.toLowerCase().includes(label.toLowerCase())) {
+          await sel.selectOption({ label: valor }, { timeout: 5000 });
+          this.log(`    Dropdown "${label}" selecionado via <select> #${i}`);
+          return;
+        }
+      }
+      // Fallback: first visible select in scope
+      if (count > 0) {
+        await selects.first().selectOption({ label: valor }, { timeout: 5000 });
+        return;
+      }
+    } catch { }
+
+    // Strategy 3: combobox (custom dropdown) scoped
+    try {
+      const combo = scope.getByRole("combobox", { name: label, exact: false }).first();
       await combo.click({ timeout: 5000 });
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(400);
       await page.getByRole("option").filter({ hasText: valor }).first().click({ timeout: 5000 });
       return;
     } catch { }
-    // Strategy 3: select by value/label partial
+
+    // Strategy 4: any combobox in scope
     try {
-      await page.getByLabel(label, { exact: false }).selectOption({ label: valor }, { timeout: 5000 });
+      const combos = scope.getByRole("combobox");
+      const count = await combos.count().catch(() => 0);
+      if (count > 0) {
+        await combos.first().click({ timeout: 5000 });
+        await page.waitForTimeout(400);
+        await page.getByRole("option").filter({ hasText: valor }).first().click({ timeout: 5000 });
+        return;
+      }
     } catch { }
+
+    this.log(`  ⚠ Não selecionou dropdown "${label}" = "${valor}"`);
   }
 }
