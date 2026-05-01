@@ -1,5 +1,6 @@
 import { Router, type IRouter } from "express";
 import { getStatusProcessamento, iniciarProcessamento, solicitarParada } from "../lib/processador";
+import { sseManager } from "../lib/sse-manager";
 import { IniciarProcessamentoBody } from "@workspace/api-zod";
 
 const router: IRouter = Router();
@@ -24,6 +25,22 @@ router.post("/processamento/iniciar", async (req, res): Promise<void> => {
 router.post("/processamento/parar", async (_req, res): Promise<void> => {
   solicitarParada();
   res.json(getStatusProcessamento());
+});
+
+router.get("/processamento/eventos", (req, res): void => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  res.write("data: {\"nivel\":\"sistema\",\"mensagem\":\"Conectado ao log em tempo real\",\"ts\":\"" + new Date().toISOString() + "\"}\n\n");
+
+  sseManager.addClient(res);
+
+  req.on("close", () => {
+    sseManager.removeClient(res);
+  });
 });
 
 export default router;

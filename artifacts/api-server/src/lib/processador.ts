@@ -1,8 +1,7 @@
 import { db, dossiesTable, execucoesTable, logsExecucaoTable, credenciaisTable } from "@workspace/db";
-import { eq, and, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { logger } from "./logger";
-import fs from "fs";
-import path from "path";
+import { sseManager } from "./sse-manager";
 
 export interface StatusProcessamento {
   emAndamento: boolean;
@@ -41,6 +40,13 @@ async function adicionarLog(
     mensagem,
     nivel,
     dossieId: dossieId ?? null,
+  });
+
+  sseManager.broadcast({
+    nivel,
+    mensagem,
+    dossieId: dossieId ?? null,
+    ts: new Date().toISOString(),
   });
 }
 
@@ -100,21 +106,27 @@ async function processarFila(
     await adicionarLog(execucaoId, `Iniciando processamento de ${dossies.length} dossiê(s)`);
     estadoProcessamento.statusTexto = "Iniciando navegador...";
 
-    let roboUBC: import("./ubc-automation").RoboUBC | null = null;
+    const { RoboUBC } = await import("./ubc-automation");
+
+    const logFn = async (msg: string, nivel: string = "info", dossieId?: number) => {
+      await adicionarLog(execucaoId, msg, nivel, dossieId);
+    };
+
+    const roboUBC = new RoboUBC(headless, (msg) => {
+      adicionarLog(execucaoId, msg).catch(() => {});
+    });
 
     try {
-      const { RoboUBC } = await import("./ubc-automation");
-      roboUBC = new RoboUBC(headless);
-
-      await adicionarLog(execucaoId, "Navegador iniciado");
-      estadoProcessamento.statusTexto = "Fazendo login no portal UBC...";
-
       await roboUBC.iniciar();
-      await roboUBC.login(credencial.usuario, credencial.senha);
+      await adicionarLog(execucaoId, "Navegador iniciado com sucesso");
 
+      estadoProcessamento.statusTexto = "Fazendo login no portal UBC...";
+      await adicionarLog(execucaoId, "Fazendo login no portal UBC...");
+      await roboUBC.login(credencial.usuario, credencial.senha);
       await adicionarLog(execucaoId, "Login realizado com sucesso");
 
       await roboUBC.irParaCadastroWeb();
+      await adicionarLog(execucaoId, "Pronto para cadastrar obras");
 
       for (let i = 0; i < dossies.length; i++) {
         if (pararFlag) {
@@ -124,64 +136,87 @@ async function processarFila(
 
         const dossie = dossies[i];
         estadoProcessamento.atual = i + 1;
-        estadoProcessamento.statusTexto = `Processando: ${dossie.nomeArquivo}`;
+        estadoProcessamento.statusTexto = `[${i + 1}/${dossies.length}] ${dossie.titulo || dossie.nomeArquivo}`;
 
-        await adicionarLog(execucaoId, `=== [${i + 1}/${dossies.length}] ${dossie.nomeArquivo} ===`, "info", dossie.id);
+        await adicionarLog(execucaoId, `━━━ [${i + 1}/${dossies.length}] ${dossie.titulo || dossie.nomeArquivo} ━━━`, "info", dossie.id);
 
-        await db.update(dossiesTable)
-          .set({ status: "processando" })
-          .where(eq(dossiesTable.id, dossie.id));
+        await db.update(dossiesTable).set({ status: "processando" }).where(eq(dossiesTable.id, dossie.id));
 
         try {
           const titulares = dossie.titulares as import("./dossie-parser").Titular[];
 
-          const resultado = await roboUBC.cadastrarObra({
-            titulo: dossie.titulo || "",
-            dataCopyright: dossie.dataCopyright || "",
-            idioma: dossie.idioma || "Portugues",
-            titulares,
-            zipPath: dossie.arquivoZip || "",
-          });
+          const resultado = await roboUBC.cadastrarObra(
+            {
+              titulo: dossie.titulo || "",
+              dataCopyright: dossie.dataCopyright || "",
+              idioma: dossie.idioma || "Portugues",
+              titulares,
+              zipPath: dossie.arquivoZip || "",
+            },
+            credencial
+          );
 
           if (resultado.sucesso) {
             await db.update(dossiesTable)
               .set({ status: "ok", mensagem: resultado.mensagem, processadoEm: new Date() })
               .where(eq(dossiesTable.id, dossie.id));
-            await adicionarLog(execucaoId, `Obra '${dossie.titulo}' cadastrada com sucesso`, "info", dossie.id);
+            await adicionarLog(execucaoId, `✓ Cadastrada com sucesso: ${dossie.titulo}`, "info", dossie.id);
             sucesso++;
           } else {
+            const isTargetClosed = resultado.mensagem.includes("TargetClosedError") ||
+              resultado.mensagem.includes("navegador fechou");
+
             await db.update(dossiesTable)
               .set({ status: "erro", mensagem: resultado.mensagem, processadoEm: new Date() })
               .where(eq(dossiesTable.id, dossie.id));
-            await adicionarLog(execucaoId, `Erro: ${resultado.mensagem}`, "erro", dossie.id);
+            await adicionarLog(execucaoId, `✗ Erro: ${resultado.mensagem}`, "erro", dossie.id);
             erro++;
+
+            // If browser crashed, try to restart session for next obra
+            if (isTargetClosed && i < dossies.length - 1) {
+              await adicionarLog(execucaoId, "Navegador fechou — reiniciando sessão...", "aviso");
+              try {
+                await roboUBC.encerrar();
+                await roboUBC.iniciar();
+                await roboUBC.login(credencial.usuario, credencial.senha);
+                await roboUBC.irParaCadastroWeb();
+                await adicionarLog(execucaoId, "Sessão reiniciada com sucesso");
+              } catch (restartErr) {
+                const msg = restartErr instanceof Error ? restartErr.message : String(restartErr);
+                await adicionarLog(execucaoId, `✗ Falha ao reiniciar sessão: ${msg}`, "erro");
+                break;
+              }
+            }
           }
 
           for (const aviso of resultado.avisos) {
-            await adicionarLog(execucaoId, `Aviso: ${aviso}`, "aviso", dossie.id);
+            await adicionarLog(execucaoId, `⚠ ${aviso}`, "aviso", dossie.id);
           }
         } catch (err: unknown) {
-          const mensagem = err instanceof Error ? err.message : String(err);
+          const mensagem = err instanceof Error ? err.message.split("\n")[0] : String(err);
           await db.update(dossiesTable)
             .set({ status: "erro", mensagem, processadoEm: new Date() })
             .where(eq(dossiesTable.id, dossie.id));
-          await adicionarLog(execucaoId, `Exceção: ${mensagem}`, "erro", dossie.id);
+          await adicionarLog(execucaoId, `✗ Exceção: ${mensagem}`, "erro", dossie.id);
           erro++;
         }
 
         if (i < dossies.length - 1 && !pararFlag) {
+          await adicionarLog(execucaoId, "Aguardando 3s...");
           await new Promise(r => setTimeout(r, 3000));
         }
       }
     } finally {
-      if (roboUBC) {
-        await roboUBC.encerrar();
-      }
+      await roboUBC.encerrar();
+      await adicionarLog(execucaoId, "Navegador encerrado");
     }
 
     const statusFinal = pararFlag ? "interrompido" : "concluido";
-    const mensagemFinal = `Fim: ${sucesso} sucesso(s), ${erro} erro(s) de ${dossies.length} dossiê(s).`;
-    await adicionarLog(execucaoId, mensagemFinal);
+    await adicionarLog(
+      execucaoId,
+      `Concluído: ${sucesso} sucesso(s), ${erro} erro(s) de ${dossies.length} dossiê(s).`,
+      erro > 0 ? "aviso" : "info"
+    );
 
     await db.update(execucoesTable)
       .set({ sucesso, erro, status: statusFinal, finalizadoEm: new Date() })
@@ -202,5 +237,6 @@ async function processarFila(
       total: 0,
       statusTexto: "Concluído",
     };
+    sseManager.broadcast({ nivel: "sistema", mensagem: "__FIM__", ts: new Date().toISOString() });
   }
 }
