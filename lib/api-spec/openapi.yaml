@@ -3,13 +3,21 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: UBC Cadastro de Obras - API specification
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: credenciais
+    description: UBC portal credentials
+  - name: dossies
+    description: Music dossier management
+  - name: processamento
+    description: Processing queue control
+  - name: historico
+    description: Execution history
 paths:
   /healthz:
     get:
@@ -24,6 +32,216 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /credenciais:
+    get:
+      operationId: getCredenciais
+      tags: [credenciais]
+      summary: Get credentials status
+      description: Returns whether UBC credentials are configured
+      responses:
+        "200":
+          description: Credentials status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CredenciaisStatus"
+    post:
+      operationId: salvarCredenciais
+      tags: [credenciais]
+      summary: Save UBC credentials
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CredenciaisInput"
+      responses:
+        "200":
+          description: Credentials saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CredenciaisStatus"
+    delete:
+      operationId: limparCredenciais
+      tags: [credenciais]
+      summary: Clear UBC credentials
+      responses:
+        "204":
+          description: Credentials cleared
+
+  /dossies:
+    get:
+      operationId: listarDossies
+      tags: [dossies]
+      summary: List all dossiers
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of dossiers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Dossie"
+
+  /dossies/{id}:
+    get:
+      operationId: getDossie
+      tags: [dossies]
+      summary: Get a dossier by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Dossier details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Dossie"
+        "404":
+          description: Not found
+    delete:
+      operationId: deletarDossie
+      tags: [dossies]
+      summary: Delete a dossier
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Deleted
+
+  /dossies/{id}/reprocessar:
+    post:
+      operationId: reprocessarDossie
+      tags: [dossies]
+      summary: Reset a failed dossier to pending
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Dossier reset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Dossie"
+        "404":
+          description: Not found
+
+  /processamento/status:
+    get:
+      operationId: getStatusProcessamento
+      tags: [processamento]
+      summary: Get current processing status
+      responses:
+        "200":
+          description: Processing status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusProcessamento"
+
+  /processamento/iniciar:
+    post:
+      operationId: iniciarProcessamento
+      tags: [processamento]
+      summary: Start processing the queue
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IniciarProcessamentoInput"
+      responses:
+        "200":
+          description: Processing started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusProcessamento"
+        "400":
+          description: Cannot start (no credentials or already running)
+
+  /processamento/parar:
+    post:
+      operationId: pararProcessamento
+      tags: [processamento]
+      summary: Stop the current processing run
+      responses:
+        "200":
+          description: Stop requested
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusProcessamento"
+
+  /historico:
+    get:
+      operationId: listarHistorico
+      tags: [historico]
+      summary: List execution history
+      responses:
+        "200":
+          description: Execution history
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Execucao"
+
+  /historico/{id}:
+    get:
+      operationId: getExecucao
+      tags: [historico]
+      summary: Get execution details with logs
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Execution details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecucaoDetalhada"
+        "404":
+          description: Not found
+
+  /resumo:
+    get:
+      operationId: getResumo
+      tags: [historico]
+      summary: Get dashboard summary stats
+      responses:
+        "200":
+          description: Summary statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Resumo"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +252,209 @@ components:
       required:
         - status
 
+    CredenciaisStatus:
+      type: object
+      properties:
+        configurado:
+          type: boolean
+        usuario:
+          type: ["string", "null"]
+      required:
+        - configurado
+        - usuario
+
+    CredenciaisInput:
+      type: object
+      properties:
+        usuario:
+          type: string
+        senha:
+          type: string
+      required:
+        - usuario
+        - senha
+
+    Titular:
+      type: object
+      properties:
+        nome:
+          type: string
+        documento:
+          type: string
+        participacao:
+          type: number
+        ehEditora:
+          type: boolean
+        dataInicio:
+          type: string
+      required:
+        - nome
+        - documento
+        - participacao
+        - ehEditora
+        - dataInicio
+
+    Dossie:
+      type: object
+      properties:
+        id:
+          type: integer
+        nomeArquivo:
+          type: string
+        titulo:
+          type: ["string", "null"]
+        dataCopyright:
+          type: ["string", "null"]
+        idioma:
+          type: ["string", "null"]
+        status:
+          type: string
+          enum: [pendente, processando, ok, erro, invalido]
+        mensagem:
+          type: ["string", "null"]
+        avisos:
+          type: array
+          items:
+            type: string
+        titulares:
+          type: array
+          items:
+            $ref: "#/components/schemas/Titular"
+        errosValidacao:
+          type: array
+          items:
+            type: string
+        criadoEm:
+          type: string
+        processadoEm:
+          type: ["string", "null"]
+      required:
+        - id
+        - nomeArquivo
+        - status
+        - avisos
+        - titulares
+        - errosValidacao
+        - criadoEm
+
+    StatusProcessamento:
+      type: object
+      properties:
+        emAndamento:
+          type: boolean
+        execucaoId:
+          type: ["integer", "null"]
+        atual:
+          type: integer
+        total:
+          type: integer
+        statusTexto:
+          type: string
+      required:
+        - emAndamento
+        - execucaoId
+        - atual
+        - total
+        - statusTexto
+
+    IniciarProcessamentoInput:
+      type: object
+      properties:
+        headless:
+          type: boolean
+
+    Execucao:
+      type: object
+      properties:
+        id:
+          type: integer
+        iniciadoEm:
+          type: string
+        finalizadoEm:
+          type: ["string", "null"]
+        total:
+          type: integer
+        sucesso:
+          type: integer
+        erro:
+          type: integer
+        status:
+          type: string
+          enum: [em_andamento, concluido, interrompido, erro]
+      required:
+        - id
+        - iniciadoEm
+        - total
+        - sucesso
+        - erro
+        - status
+
+    LogExecucao:
+      type: object
+      properties:
+        id:
+          type: integer
+        nivel:
+          type: string
+          enum: [info, erro, aviso]
+        mensagem:
+          type: string
+        dossieId:
+          type: ["integer", "null"]
+        criadoEm:
+          type: string
+      required:
+        - id
+        - nivel
+        - mensagem
+        - criadoEm
+
+    ExecucaoDetalhada:
+      type: object
+      properties:
+        id:
+          type: integer
+        iniciadoEm:
+          type: string
+        finalizadoEm:
+          type: ["string", "null"]
+        total:
+          type: integer
+        sucesso:
+          type: integer
+        erro:
+          type: integer
+        status:
+          type: string
+          enum: [em_andamento, concluido, interrompido, erro]
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogExecucao"
+      required:
+        - id
+        - iniciadoEm
+        - total
+        - sucesso
+        - erro
+        - status
+        - logs
+
+    Resumo:
+      type: object
+      properties:
+        total:
+          type: integer
+        pendentes:
+          type: integer
+        processados:
+          type: integer
+        erros:
+          type: integer
+        ultimaExecucao:
+          $ref: "#/components/schemas/Execucao"
+      required:
+        - total
+        - pendentes
+        - processados
+        - erros
