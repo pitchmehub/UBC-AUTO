@@ -63,9 +63,7 @@ export class RoboUBC {
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         "--disable-gpu",
-        "--no-first-run",
         "--no-zygote",
-        "--single-process",
       ],
     });
     this.context = await this.browser.newContext({ acceptDownloads: true });
