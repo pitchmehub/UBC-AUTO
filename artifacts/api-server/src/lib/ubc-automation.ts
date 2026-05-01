@@ -56,7 +56,18 @@ export class RoboUBC {
 
   async iniciar(): Promise<void> {
     const { chromium } = await import("playwright");
-    this.browser = await chromium.launch({ headless: this.headless });
+    this.browser = await chromium.launch({
+      headless: this.headless,
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-zygote",
+        "--single-process",
+      ],
+    });
     this.context = await this.browser.newContext({ acceptDownloads: true });
     await this.context.setDefaultTimeout(30000);
     this.page = await this.context.newPage();
