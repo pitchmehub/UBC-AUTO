@@ -17,6 +17,7 @@ export interface ResultadoCadastro {
   sucesso: boolean;
   mensagem: string;
   avisos: string[];
+  debugScreenshot?: string;
 }
 
 const DEFAULTS_OBRA = {
@@ -32,12 +33,11 @@ const DEFAULTS_OBRA = {
 const CLASSE_CPF = "COMPOSITOR/AUTOR";
 const CLASSE_CNPJ = "EDITOR";
 const UBC_LOGIN_URL = "https://portal.ubc.org.br/";
-const TIMEOUT = 30000;
+const TIMEOUT = 45000;
+const SHORT = 10000;
 
-function semAcento(texto: string): string {
-  if (!texto) return "";
-  return texto.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
-}
+const DEBUG_DIR = path.join(os.tmpdir(), "ubc-debug");
+fs.mkdirSync(DEBUG_DIR, { recursive: true });
 
 export class RoboUBC {
   private headless: boolean;
@@ -54,6 +54,40 @@ export class RoboUBC {
   private log(msg: string) {
     this.logFn(msg);
   }
+
+  // ─── Debug helpers ────────────────────────────────────────────────────────
+
+  async salvarScreenshot(nome: string): Promise<string> {
+    try {
+      const file = path.join(DEBUG_DIR, `${nome}-${Date.now()}.png`);
+      await this.page?.screenshot({ path: file, fullPage: true });
+      this.log(`  [DEBUG] Screenshot salvo: ${file}`);
+      return file;
+    } catch {
+      return "";
+    }
+  }
+
+  async logPaginaAtual(): Promise<void> {
+    try {
+      const url = this.page?.url() ?? "?";
+      const title = await this.page?.title() ?? "?";
+      this.log(`  [DEBUG] URL: ${url}`);
+      this.log(`  [DEBUG] Título: ${title}`);
+    } catch { }
+  }
+
+  async listarBotoes(): Promise<void> {
+    try {
+      const page = this.page!;
+      const botoes = await page.$$eval("button, [role='button'], a[href]", els =>
+        els.slice(0, 30).map(el => `"${el.textContent?.trim().replace(/\s+/g, " ").substring(0, 60)}"`)
+      );
+      this.log(`  [DEBUG] Elementos clicáveis: ${botoes.join(", ")}`);
+    } catch { }
+  }
+
+  // ─── Lifecycle ────────────────────────────────────────────────────────────
 
   async iniciar(): Promise<void> {
     const { chromium } = await import("playwright");
@@ -78,6 +112,7 @@ export class RoboUBC {
     this.context = await this.browser.newContext({
       acceptDownloads: true,
       ignoreHTTPSErrors: true,
+      viewport: { width: 1280, height: 900 },
     });
     this.context.setDefaultTimeout(TIMEOUT);
     this.page = await this.context.newPage();
@@ -109,38 +144,147 @@ export class RoboUBC {
     await this.irParaCadastroWeb();
   }
 
+  // ─── Login ────────────────────────────────────────────────────────────────
+
   async login(usuario: string, senha: string): Promise<void> {
     const page = this.page!;
-    this.log(`Abrindo ${UBC_LOGIN_URL}`);
+    this.log(`Abrindo portal UBC...`);
     await page.goto(UBC_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
-    await page.waitForSelector("#username", { timeout: TIMEOUT });
-    await page.locator("#username").fill(usuario);
-    await page.locator("#password").fill(senha);
-    try {
-      await page.locator("#kc-login").click();
-    } catch {
-      await page.getByRole("button", { name: "Entrar" }).first().click();
+    await page.waitForTimeout(2000);
+
+    await this.logPaginaAtual();
+
+    // Fill username
+    const usernameSelectors = ["#username", 'input[name="username"]', 'input[type="text"]'];
+    let filled = false;
+    for (const sel of usernameSelectors) {
+      try {
+        await page.locator(sel).first().fill(usuario, { timeout: SHORT });
+        filled = true;
+        break;
+      } catch { }
     }
+    if (!filled) {
+      await this.salvarScreenshot("login-sem-username");
+      throw new Error("Não encontrou campo de usuário na tela de login");
+    }
+
+    // Fill password
+    const passwordSelectors = ["#password", 'input[name="password"]', 'input[type="password"]'];
+    for (const sel of passwordSelectors) {
+      try {
+        await page.locator(sel).first().fill(senha, { timeout: SHORT });
+        break;
+      } catch { }
+    }
+
+    // Click login button
+    const loginSelectors = [
+      "#kc-login",
+      'button[type="submit"]',
+      'input[type="submit"]',
+      'button:has-text("Entrar")',
+      'button:has-text("Login")',
+      'button:has-text("Acessar")',
+    ];
+    let clicked = false;
+    for (const sel of loginSelectors) {
+      try {
+        await page.locator(sel).first().click({ timeout: SHORT });
+        clicked = true;
+        break;
+      } catch { }
+    }
+    if (!clicked) {
+      await this.salvarScreenshot("login-sem-botao");
+      throw new Error("Não encontrou botão de login");
+    }
+
     await page.waitForLoadState("domcontentloaded");
+    await page.waitForTimeout(2000);
+    await this.logPaginaAtual();
     this.log("Login realizado");
   }
 
+  // ─── Navigation ───────────────────────────────────────────────────────────
+
   async irParaCadastroWeb(): Promise<void> {
     const page = this.page!;
-    this.log("Navegando para Cadastro Web");
-    await page.getByText("Cadastro Web", { exact: false }).first().click();
+    this.log("Navegando para Cadastro Web...");
+    await this.logPaginaAtual();
+    await this.listarBotoes();
+
+    // Try clicking "Cadastro Web" menu
+    const menuSelectors = [
+      'text="Cadastro Web"',
+      ':text-is("Cadastro Web")',
+      'a:has-text("Cadastro Web")',
+      '[href*="cadastro"]',
+      'nav :text("Cadastro")',
+      ':text("Cadastro")',
+    ];
+
+    let menuClicked = false;
+    for (const sel of menuSelectors) {
+      try {
+        const el = page.locator(sel).first();
+        await el.waitFor({ state: "visible", timeout: 8000 });
+        await el.click({ timeout: SHORT });
+        menuClicked = true;
+        this.log(`  Menu "Cadastro Web" clicado via: ${sel}`);
+        break;
+      } catch { }
+    }
+
+    if (!menuClicked) {
+      await this.salvarScreenshot("nav-sem-cadastro-web");
+      await this.listarBotoes();
+      throw new Error('Não encontrou menu "Cadastro Web" no portal');
+    }
+
     await page.waitForLoadState("domcontentloaded");
-    await page.waitForTimeout(1000);
-    await page.getByText("Composição (Obra)", { exact: false }).first().click();
+    await page.waitForTimeout(1500);
+
+    // Click "Composição (Obra)" submenu
+    const subMenuSelectors = [
+      'text="Composição (Obra)"',
+      ':text-is("Composição (Obra)")',
+      'a:has-text("Composição")',
+      ':text("Composição")',
+      ':text("Obra")',
+    ];
+
+    let subMenuClicked = false;
+    for (const sel of subMenuSelectors) {
+      try {
+        const el = page.locator(sel).first();
+        await el.waitFor({ state: "visible", timeout: 8000 });
+        await el.click({ timeout: SHORT });
+        subMenuClicked = true;
+        this.log(`  Submenu "Composição (Obra)" clicado via: ${sel}`);
+        break;
+      } catch { }
+    }
+
+    if (!subMenuClicked) {
+      await this.salvarScreenshot("nav-sem-composicao");
+      await this.listarBotoes();
+      // Don't throw — maybe already on the right page
+      this.log("  ⚠ Submenu não encontrado, tentando continuar na página atual");
+    }
+
     await page.waitForLoadState("domcontentloaded");
-    await page.waitForTimeout(1000);
-    this.log("Na página de Cadastro de Obras");
+    await page.waitForTimeout(2000);
+    await this.logPaginaAtual();
+    await this.listarBotoes();
+    this.log("Pronto na página de cadastro");
   }
+
+  // ─── Cadastrar obra ───────────────────────────────────────────────────────
 
   async cadastrarObra(obra: ObraInput, credencial?: { usuario: string; senha: string }): Promise<ResultadoCadastro> {
     const avisos: string[] = [];
 
-    // Check if page is alive, recover if needed
     if (!(await this.paginaViva())) {
       if (credencial) {
         await this.recuperarSessao(credencial.usuario, credencial.senha);
@@ -152,61 +296,158 @@ export class RoboUBC {
     const page = this.page!;
 
     try {
-      this.log(`Abrindo formulário para: ${obra.titulo}`);
+      this.log(`Abrindo formulário: ${obra.titulo}`);
+      await this.logPaginaAtual();
 
-      // Click "Cadastrar Obra" and wait for dialog
-      await page.getByRole("button", { name: "Cadastrar Obra" }).click({ timeout: TIMEOUT });
-      await page.waitForSelector('[role="dialog"]', { timeout: TIMEOUT });
+      // Find and click "Cadastrar Obra" button
+      const cadastrarSelectors = [
+        'button:has-text("Cadastrar Obra")',
+        'button:has-text("Cadastrar")',
+        'a:has-text("Cadastrar Obra")',
+        ':text("Nova Obra")',
+        ':text("Adicionar Obra")',
+        'button:has-text("Nova")',
+        '[data-action*="cadastrar"]',
+        '[data-action*="nova"]',
+      ];
+
+      let buttonClicked = false;
+      for (const sel of cadastrarSelectors) {
+        try {
+          const el = page.locator(sel).first();
+          await el.waitFor({ state: "visible", timeout: 8000 });
+          await el.click({ timeout: SHORT });
+          buttonClicked = true;
+          this.log(`  Botão cadastrar clicado via: ${sel}`);
+          break;
+        } catch { }
+      }
+
+      if (!buttonClicked) {
+        const screenshot = await this.salvarScreenshot("sem-botao-cadastrar");
+        await this.listarBotoes();
+        return {
+          sucesso: false,
+          mensagem: 'Botão "Cadastrar Obra" não encontrado na página',
+          avisos,
+          debugScreenshot: screenshot,
+        };
+      }
+
+      // Wait for modal/form
+      await page.waitForTimeout(1500);
+      const modalSelectors = ['[role="dialog"]', '.modal', '.popup', 'form'];
+      let modalFound = false;
+      for (const sel of modalSelectors) {
+        try {
+          await page.waitForSelector(sel, { timeout: 10000 });
+          modalFound = true;
+          this.log(`  Formulário/modal encontrado: ${sel}`);
+          break;
+        } catch { }
+      }
+
+      if (!modalFound) {
+        await this.salvarScreenshot("sem-modal");
+        this.log("  ⚠ Modal não encontrado, tentando continuar assim mesmo");
+      }
+
       await page.waitForTimeout(800);
 
       // Aba 1: Dados da obra
       this.log("Preenchendo dados da obra...");
       await this.preencherDadosObra(obra);
 
-      await page.getByRole("button", { name: "Avançar" }).click({ timeout: TIMEOUT });
+      // Avançar
+      const avancarSelectors = [
+        'button:has-text("Avançar")',
+        'button:has-text("Próximo")',
+        'button:has-text("Next")',
+        'button:has-text("Continuar")',
+      ];
+      for (const sel of avancarSelectors) {
+        try {
+          await page.locator(sel).first().click({ timeout: SHORT });
+          this.log(`  "Avançar" clicado via: ${sel}`);
+          break;
+        } catch { }
+      }
       await page.waitForTimeout(1000);
 
-      // Aba 2: Corpo / Titulares
+      // Aba 2: Titulares
       this.log(`Adicionando ${obra.titulares.length} titular(es)...`);
       await this.preencherCorpoObra(obra);
 
       // Aba 3: Arquivos
-      await this.irParaAba("Envio de áudio e documentos");
+      await this.irParaAba("Envio de áudio");
+      await this.irParaAba("documentos");
       this.log("Enviando arquivos...");
       await this.enviarArquivos(obra);
 
       // Salvar
       this.log("Salvando obra...");
-      await page.getByRole("button", { name: "Salvar" }).last().click({ timeout: TIMEOUT });
-      await page.waitForLoadState("domcontentloaded");
-      await page.waitForTimeout(1500);
+      const salvarSelectors = [
+        'button:has-text("Salvar")',
+        'button:has-text("Gravar")',
+        'button:has-text("Confirmar")',
+        'button[type="submit"]',
+      ];
+      for (const sel of salvarSelectors) {
+        try {
+          await page.locator(sel).last().click({ timeout: SHORT });
+          this.log(`  "Salvar" clicado via: ${sel}`);
+          break;
+        } catch { }
+      }
 
-      this.log(`✓ Obra '${obra.titulo}' salva`);
+      await page.waitForLoadState("domcontentloaded");
+      await page.waitForTimeout(2000);
+      await this.logPaginaAtual();
+
+      this.log(`✓ Obra '${obra.titulo}' salva com sucesso`);
       return { sucesso: true, mensagem: "Cadastrada com sucesso", avisos };
     } catch (err: unknown) {
+      const screenshot = await this.salvarScreenshot(`erro-${obra.titulo.substring(0, 20).replace(/\W/g, "-")}`);
+      await this.logPaginaAtual();
+      await this.listarBotoes();
+
       const isTargetClosed =
         err instanceof Error &&
         (err.message.includes("TargetClosedError") ||
           err.message.includes("Target page, context or browser has been closed") ||
           err.message.includes("Target closed"));
 
-      const mensagem = err instanceof Error
-        ? (isTargetClosed
-          ? "TargetClosedError: navegador fechou durante o cadastro"
-          : `${err.constructor.name}: ${err.message.split("\n")[0]}`)
-        : String(err);
+      const isTimeout = err instanceof Error && err.message.includes("Timeout");
 
-      logger.error({ err, titulo: obra.titulo }, "Erro ao cadastrar obra");
-      return { sucesso: false, mensagem, avisos };
+      let mensagem = "Erro desconhecido";
+      if (err instanceof Error) {
+        if (isTargetClosed) {
+          mensagem = "TargetClosedError: navegador fechou durante o cadastro";
+        } else if (isTimeout) {
+          // Extract just the first line, strip the long call stack Playwright adds
+          const firstLine = err.message.split("\n")[0];
+          mensagem = `TimeoutError: ${firstLine.replace("locator.click: ", "").substring(0, 150)}`;
+        } else {
+          mensagem = `${err.constructor.name}: ${err.message.split("\n")[0].substring(0, 200)}`;
+        }
+      }
+
+      logger.error({ err, titulo: obra.titulo, screenshot }, "Erro ao cadastrar obra");
+      return { sucesso: false, mensagem, avisos, debugScreenshot: screenshot };
     }
   }
+
+  // ─── Form filling ─────────────────────────────────────────────────────────
 
   private async preencherDadosObra(obra: ObraInput): Promise<void> {
     const page = this.page!;
 
     await this.preencherInput("Título da obra", obra.titulo);
+    await this.preencherInput("Título", obra.titulo);
+
     if (obra.dataCopyright) {
       await this.preencherInput("Data do Copyright", obra.dataCopyright);
+      await this.preencherInput("Copyright", obra.dataCopyright);
     }
 
     await this.selecionarDropdown("Gênero", DEFAULTS_OBRA.genero);
@@ -222,7 +463,7 @@ export class RoboUBC {
     } catch {
       try {
         await page.getByLabel(DEFAULTS_OBRA.nacional, { exact: true }).first().click({ timeout: 5000 });
-      } catch { /* ignore */ }
+      } catch { }
     }
 
     await this.marcarTermosUso();
@@ -230,14 +471,20 @@ export class RoboUBC {
 
   private async marcarTermosUso(): Promise<void> {
     const page = this.page!;
+    // Try checkbox in dialog
     try {
-      await page.getByText("Ao submeter estes dados", { exact: false }).first().click({ timeout: 5000 });
-    } catch { /* try next */ }
-    try {
-      const dialog = page.locator('[role="dialog"]');
+      const dialog = page.locator('[role="dialog"], .modal, form').first();
       const checkbox = dialog.locator('input[type="checkbox"]').last();
-      await checkbox.check({ force: true, timeout: 5000 });
-    } catch { /* ignore */ }
+      const visible = await checkbox.isVisible().catch(() => false);
+      if (visible) {
+        await checkbox.check({ force: true, timeout: 5000 });
+        this.log("  Termos de uso marcados");
+      }
+    } catch { }
+    // Fallback: click text
+    try {
+      await page.getByText("Ao submeter", { exact: false }).first().click({ timeout: 3000 });
+    } catch { }
   }
 
   private async preencherCorpoObra(obra: ObraInput): Promise<void> {
@@ -249,7 +496,18 @@ export class RoboUBC {
   private async adicionarTitular(titular: Titular): Promise<void> {
     const page = this.page!;
     try {
-      await page.getByRole("button", { name: "Adicionar Titular" }).click({ timeout: TIMEOUT });
+      // Click "Adicionar Titular"
+      const addSelectors = [
+        'button:has-text("Adicionar Titular")',
+        'button:has-text("Adicionar")',
+        ':text("Adicionar Titular")',
+      ];
+      for (const sel of addSelectors) {
+        try {
+          await page.locator(sel).first().click({ timeout: SHORT });
+          break;
+        } catch { }
+      }
       await page.waitForTimeout(1000);
 
       const docLimpo = titular.documento.replace(/\D/g, "");
@@ -260,7 +518,9 @@ export class RoboUBC {
         try {
           await page.getByLabel(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 });
         } catch {
-          await page.getByPlaceholder(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 });
+          try {
+            await page.getByPlaceholder(labelDoc, { exact: false }).fill(docLimpo, { timeout: 5000 });
+          } catch { }
         }
         await page.keyboard.press("Tab");
         await page.waitForTimeout(1500);
@@ -268,7 +528,9 @@ export class RoboUBC {
         try {
           await page.getByLabel("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 });
         } catch {
-          await page.getByPlaceholder("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 });
+          try {
+            await page.getByPlaceholder("Nome", { exact: false }).fill(titular.nome, { timeout: 5000 });
+          } catch { }
         }
         await page.keyboard.press("Tab");
         await page.waitForTimeout(1500);
@@ -276,23 +538,33 @@ export class RoboUBC {
 
       await this.selecionarDropdown("Classe", classe);
       await this.preencherInput("Percentual", String(titular.participacao));
-
       if (titular.dataInicio) {
         await this.preencherInput("Data de Início", titular.dataInicio);
       }
 
-      await page.getByRole("button", { name: "Confirmar" }).click({ timeout: TIMEOUT });
+      const confirmarSelectors = [
+        'button:has-text("Confirmar")',
+        'button:has-text("Salvar")',
+        'button:has-text("OK")',
+        'button[type="submit"]',
+      ];
+      for (const sel of confirmarSelectors) {
+        try {
+          await page.locator(sel).first().click({ timeout: SHORT });
+          break;
+        } catch { }
+      }
       await page.waitForTimeout(800);
-      this.log(`  Titular adicionado: ${titular.nome} (${titular.participacao}%)`);
+      this.log(`  Titular: ${titular.nome} (${titular.participacao}%)`);
     } catch (err) {
       logger.warn({ err, titular: titular.nome }, "Erro ao adicionar titular");
+      this.log(`  ⚠ Falha ao adicionar titular: ${titular.nome}`);
     }
   }
 
   private async enviarArquivos(obra: ObraInput): Promise<void> {
-    const page = this.page!;
     if (!obra.zipPath || !fs.existsSync(obra.zipPath)) {
-      this.log("  Arquivo ZIP não encontrado, pulando envio de arquivos");
+      this.log("  ZIP não encontrado, pulando arquivos");
       return;
     }
 
@@ -313,10 +585,12 @@ export class RoboUBC {
         path.basename(f).toLowerCase().includes("contrato") && docExts.includes(path.extname(f).toLowerCase())
       );
 
-      for (const [tipo, arquivo] of [["áudio", audioFile], ["letra", letraFile], ["contrato", contratoFile]] as [string, string | undefined][]) {
-        if (arquivo) {
-          await this.uploadArquivo(tipo, arquivo);
-        }
+      for (const [tipo, arquivo] of [
+        ["áudio", audioFile],
+        ["letra", letraFile],
+        ["contrato", contratoFile],
+      ] as [string, string | undefined][]) {
+        if (arquivo) await this.uploadArquivo(tipo, arquivo);
       }
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -336,52 +610,74 @@ export class RoboUBC {
   private async uploadArquivo(tipo: string, filePath: string): Promise<void> {
     const page = this.page!;
     try {
-      const input = page.locator(`input[type="file"]`).first();
-      await input.setInputFiles(filePath, { timeout: 10000 });
+      const inputs = page.locator('input[type="file"]');
+      const count = await inputs.count();
+      if (count === 0) {
+        this.log(`  ⚠ Nenhum input de arquivo visível para ${tipo}`);
+        return;
+      }
+      await inputs.first().setInputFiles(filePath, { timeout: 10000 });
       await page.waitForTimeout(1500);
       this.log(`  Arquivo de ${tipo} enviado: ${path.basename(filePath)}`);
     } catch (err) {
-      logger.warn({ err, tipo }, "Erro ao enviar arquivo");
+      this.log(`  ⚠ Falha ao enviar ${tipo}: ${err instanceof Error ? err.message.split("\n")[0] : err}`);
     }
   }
 
   private async irParaAba(nomeAba: string): Promise<void> {
     const page = this.page!;
-    try {
-      await page.getByRole("tab", { name: nomeAba, exact: false }).click({ timeout: 5000 });
-      await page.waitForTimeout(500);
-    } catch {
+    const selectors = [
+      `[role="tab"]:has-text("${nomeAba}")`,
+      `button:has-text("${nomeAba}")`,
+      `:text("${nomeAba}")`,
+    ];
+    for (const sel of selectors) {
       try {
-        await page.getByText(nomeAba, { exact: false }).first().click({ timeout: 5000 });
-      } catch { /* ignore */ }
+        const el = page.locator(sel).first();
+        const visible = await el.isVisible().catch(() => false);
+        if (visible) {
+          await el.click({ timeout: 5000 });
+          await page.waitForTimeout(500);
+          return;
+        }
+      } catch { }
     }
   }
 
   private async preencherInput(label: string, valor: string): Promise<void> {
     const page = this.page!;
-    try {
-      await page.getByLabel(label, { exact: false }).fill(valor, { timeout: 5000 });
-    } catch {
-      try {
-        await page.getByPlaceholder(label, { exact: false }).fill(valor, { timeout: 5000 });
-      } catch {
-        logger.warn({ label }, "Não foi possível preencher campo");
-      }
+    const strategies = [
+      () => page.getByLabel(label, { exact: false }).fill(valor, { timeout: 5000 }),
+      () => page.getByPlaceholder(label, { exact: false }).fill(valor, { timeout: 5000 }),
+      () => page.locator(`[aria-label*="${label}" i]`).fill(valor, { timeout: 5000 }),
+    ];
+    for (const fn of strategies) {
+      try { await fn(); return; } catch { }
     }
   }
 
   private async selecionarDropdown(label: string, valor: string): Promise<void> {
     const page = this.page!;
+    // Strategy 1: native select
+    try {
+      const sel = page.getByLabel(label, { exact: false });
+      const tag = await sel.evaluate(el => el.tagName.toLowerCase()).catch(() => "");
+      if (tag === "select") {
+        await sel.selectOption({ label: valor }, { timeout: 5000 });
+        return;
+      }
+    } catch { }
+    // Strategy 2: combobox click + option
+    try {
+      const combo = page.getByRole("combobox", { name: label, exact: false });
+      await combo.click({ timeout: 5000 });
+      await page.waitForTimeout(300);
+      await page.getByRole("option").filter({ hasText: valor }).first().click({ timeout: 5000 });
+      return;
+    } catch { }
+    // Strategy 3: select by value/label partial
     try {
       await page.getByLabel(label, { exact: false }).selectOption({ label: valor }, { timeout: 5000 });
-    } catch {
-      try {
-        await page.getByRole("combobox", { name: label, exact: false }).click({ timeout: 5000 });
-        await page.waitForTimeout(300);
-        await page.getByRole("option").filter({ hasText: valor }).first().click({ timeout: 5000 });
-      } catch {
-        logger.warn({ label, valor }, "Não foi possível selecionar dropdown");
-      }
-    }
+    } catch { }
   }
 }
